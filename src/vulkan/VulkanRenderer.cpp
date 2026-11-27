@@ -18,9 +18,6 @@
 #include "render/VoxelTextureFiles.hpp"
 #include "vulkan/StreamPriority.hpp"
 #include "vulkan/VulkanUtils.hpp"
-#include "voxel/SdfBox.hpp"
-#include "voxel/SdfField.hpp"
-#include "voxel/SdfHandover.hpp"
 #include "voxel/VoxelTypes.hpp"
 
 namespace vv::vulkan {
@@ -52,13 +49,6 @@ constexpr std::size_t kStreamSprintChunks = 16;
 // How many chunks the generation worker may run ahead of the upload pump
 // (bounds worker memory: N x 128 KB of staged voxel data).
 constexpr std::size_t kGenBacklog = 6;
-// Pass 49: open sky kept above the highest solid cell of the SDF box's
-// footprint. The soft-shadow penumbra a caster's top corner casts lives in
-// that margin, so cropping flush to the terrain would flatten the light right
-// above cliffs/overhangs. On the test terrain the highest solid cell is y=93
-// of 128, so the band is 110 cells: 18 rows (14% of the cells, ~2.7 MB of the
-// upload) dropped - and flatter ground drops far more, since it is all sky.
-constexpr std::uint32_t kVoxelSdfBandMargin = 16;
 // Chunk fade-in duration (seconds) and the first far-field activation
 // fade (recenters never fade - their cells are identical).
 constexpr double kChunkFadeSeconds = 0.6;
@@ -121,62 +111,13 @@ bool VulkanRenderer::init(const InitInfo& info, std::string& outError) {
   } else if (!farLodRequested) {
     m_voxelConfig.farLodRadiusChunks = 0;
   }
-  m_sdfShadows = vv::core::options().sdfShadows;
-  if (vv::core::options().shadowSharp) {
-    m_sdfShadows = false;
-  }
-  std::fprintf(stderr, "[vulkan] far LOD: %s (--far-lod), shadows: %s\n",
+  m_rayTracedShadows = vv::core::options().rayTracedShadows;
+  std::fprintf(stderr, "[vulkan] far LOD: %s (--far-lod), ray-traced shadows: %s\n",
                farLodRequested ? "on" : "off",
-               m_sdfShadows ? "SDF experiment" : "exact binary");
-  if (m_sdfShadows) {
-    // Pass 49: how far the camera's chunk may drift from the live field's
-    // center before the box is rebuilt. The box covers +/- kSdfHalfChunks
-    // chunks, so the default of 1 keeps two chunks of high-quality field in
-    // front of the camera while cutting the rebake rate to ~half; 0 restores
-    // the old "every completed region move" cadence (the A/B lever), and 2 is
-    // the most the coverage allows.
-    m_sdfMarginChunks = 1;
-    if (vv::core::options().sdfMarginSet) {
-      m_sdfMarginChunks = static_cast<std::uint32_t>(
-          std::clamp(vv::core::options().sdfMargin, 0,
-                     static_cast<int>(
-                         vv::vulkan::VoxelResources::kSdfHalfChunks) -
-                         1));
-    }
-    std::fprintf(stderr,
-                 "[vulkan] SDF rebuild margin: %u chunk(s) of drift (box "
-                 "covers %u)\n",
-                 m_sdfMarginChunks,
-                 vv::vulkan::VoxelResources::kSdfHalfChunks);
-    // Pass 57: the soft shadow ray is jittered per pixel as a CONE plus a
-    // fixed world displacement at the origin, which turns the discrete march's
-    // coherent sampling error (bands across a penumbra, stepped contacts) into
-    // noise at one pixel's scale. The lever is the CONE SLOPE (unset = the
-    // shader's kShadowJitterDefault, 0.002 since pass 57's follow-up commit and
-    // the owner's on-device pick; 0 for the un-jittered estimate, up to 0.5 =
-    // a 27-degree cone to overshoot on purpose; the contact displacement scales
-    // with it linearly). It rides pc.camera.w to the shader.
-    if (vv::core::options().shadowJitterSet) {
-      m_shadowJitter =
-          std::clamp(vv::core::options().shadowJitter, 0.0f, 0.5f);
-    }
-    if (m_shadowJitter < 0.0f) {
-      std::fprintf(stderr,
-                   "[vulkan] shadow ray jitter: shader default "
-                   "(kShadowJitterDefault)\n");
-    } else if (m_shadowJitter == 0.0f) {
-      std::fprintf(stderr, "[vulkan] shadow ray jitter: off (un-jittered)\n");
-    } else {
-      std::fprintf(stderr,
-                   "[vulkan] shadow ray jitter: %.3f slope (contact floor "
-                   "%.3f vox)\n",
-                   static_cast<double>(m_shadowJitter),
-                   static_cast<double>(
-                       vv::voxel::shadowJitterFloorVox(m_shadowJitter)));
-    }
-  }
+               m_rayTracedShadows ? "on" : "off (per-voxel skylight)");
 
-  // Debug visualization (see docs/AGENT_NOTES.md): --debug-term false-colors
+
+  // Debug visualization: --debug-term false-colors
   // each pixel by ray-termination cause.
   m_debugTerminators = vv::core::options().debugTerm;
   m_perfEnabled = vv::core::options().perf;
@@ -269,18 +210,11 @@ void VulkanRenderer::drawFrame() {
     farFade = static_cast<float>(
         std::min(elapsed / kFarFadeSeconds, 1.0));
   }
-  // Pass 62: the ambient sky-visibility term and its cave floor ride the
-  // scene uniform (SceneUBO.ambient). < 0 in y = the shader's own default, so
-  // "unset" never has to be spelled out twice (the pass-51 lesson: a uniform
-  // whose writer and reader disagree is worse than no uniform).
-  const vv::core::GameOptions& vvOptions = vv::core::options();
   m_sceneUniform.update(
       m_camera, m_timeSeconds, m_lighting,
       glm::vec4(m_debugTerminators ? 1.0f : 0.0f, farFade,
-                m_sdfShadows ? 1.0f : 0.0f, 0.0f),
-      glm::vec4(vvOptions.ambient ? 1.0f : 0.0f,
-                vvOptions.ambientFloorSet ? vvOptions.ambientFloor : -1.0f,
-                0.0f, 0.0f));
+                m_rayTracedShadows ? 1.0f : 0.0f, 0.0f));
+
 
   if (m_swapchain == VK_NULL_HANDLE) {
     // A recreate failed above and left no swapchain to acquire from. Retry;
@@ -421,13 +355,7 @@ void VulkanRenderer::cleanup() {
   }
   m_farBuildRunning = false;
   m_farPendingReady = false;
-  // Join the 3D voxel SDF builder thread (pass 38): it reads the world
-  // chunks (owned by m_world, destroyed below) and fills m_sdfPending.
-  if (m_sdfThread.joinable()) {
-    m_sdfThread.join();
-  }
-  m_sdfBuildRunning = false;
-  m_sdfPendingReady = false;
+
 
   if (m_device) {
     vkDeviceWaitIdle(m_device);
@@ -606,15 +534,7 @@ void VulkanRenderer::updateWorld(const glm::vec3& cameraPosition) {
   const int32_t chunkZ = static_cast<int32_t>(
       std::floor(cameraPosition.z / chunkWorldZ));
 
-  // 3D voxel SDF (pass 38, VV_SDF_SHADOWS=1): decide whether the field must
-  // follow the camera, then drive the handover (join + no-wait upload, a
-  // sub-millisecond fence-scoped copy and a no-op atomic load every other
-  // frame). Pass 49: the rebuild is armed HERE, from the camera's CURRENT
-  // chunk and only once its coverage is about to run out - see
-  // SdfHandover::needsRecenter for why the old region-move trigger was
-  // rebuilding 2-3x more often than the field needs.
-  followSdfField(chunkX, chunkZ);
-  ensureSdfField();
+
 
   if (m_streamActive) {
     if (chunkX != m_streamTarget.x || chunkZ != m_streamTarget.z) {
@@ -1111,14 +1031,7 @@ void VulkanRenderer::finishRegionMove() {
   m_regionCenter = m_streamTarget;
   m_streamActive = false;
 
-  // 3D voxel SDF (pass 38, VV_SDF_SHADOWS=1): this used to be where the
-  // rebuild was requested, once per completed region move. Pass 49 moved that
-  // decision to followSdfField (called every frame from updateWorld): it waits
-  // until the camera's chunk has drifted past the live field's margin, and it
-  // aims the build at the camera's CURRENT chunk instead of the chunk the
-  // stream just finished. The old field keeps rendering until the new one is
-  // published, so there is still no gap - but the builder thread is no longer
-  // running a rebake loop behind every chunk crossing.
+
 
   // The seam patch now drains incrementally from updateWorld
   // (drainFarPatch); nothing to do here.
@@ -1271,330 +1184,6 @@ void VulkanRenderer::ensureFarField(int32_t centerChunkX,
     if (needsRebuild) {
       launchFarFieldBuild(centerChunkX, centerChunkZ);
     }
-  }
-}
-
-void VulkanRenderer::launchSdfBuild(int32_t centerChunkX,
-                                    int32_t centerChunkZ) {
-  if (m_sdfBuildRunning.load() || !m_sdfShadows || !m_world) {
-    return;
-  }
-
-  const auto& cfg = m_voxelConfig;
-  // Box geometry + the voxel -> chunk mapping live in voxel/SdfBox.hpp so the
-  // CPU test can pin them against the real Chunk layout (pass 39: the box was
-  // indexed with the wrong Z stride, which garbled the whole field).
-  const vv::voxel::SdfBoxGeometry box = vv::voxel::SdfBoxGeometry::centeredOn(
-      centerChunkX, centerChunkZ, vv::vulkan::VoxelResources::kSdfHalfChunks,
-      cfg.chunkSizeX, cfg.chunkSizeZ, cfg.worldHeight);
-  if (!box.valid()) {
-    std::fprintf(stderr,
-                 "[vulkan] SDF build skipped: bad box geometry (%ux%ux%u, "
-                 "chunks %u at %ux%u)\n",
-                 box.nx, box.ny, box.nz, box.chunksPerSide, box.chunkSizeX,
-                 box.chunkSizeZ);
-    return;
-  }
-  // Pass 50: the seed is packed into three bit fields, so the box's spans
-  // have to fit 31 bits together. (They do with room to spare for any sane
-  // config: the default box packs 8 + 7 + 8 = 23 bits. A body that big would
-  // also need a ~300 MB seed buffer.) Refuse it here with a reason rather
-  // than upload a field of empty seeds.
-  const vv::voxel::SdfField::SeedBits seedBits =
-      vv::voxel::SdfField::seedBitsFor(static_cast<int>(box.nx),
-                                       static_cast<int>(box.ny),
-                                       static_cast<int>(box.nz));
-  if (!seedBits.fits()) {
-    std::fprintf(stderr,
-                 "[vulkan] SDF build skipped: a %ux%ux%u box needs %d seed "
-                 "bits (max %d)\n",
-                 box.nx, box.ny, box.nz,
-                 seedBits.x + seedBits.y + seedBits.z,
-                 vv::voxel::kMaxSeedBits);
-    return;
-  }
-  m_sdfPendingReady = false;
-  m_sdfBuildRunning = true;
-
-  const std::uint32_t side = box.chunksPerSide;
-  const int32_t firstChunkX = centerChunkX - static_cast<int32_t>(side / 2u);
-  const int32_t firstChunkZ = centerChunkZ - static_cast<int32_t>(side / 2u);
-  // The box covers whole chunks [center-half, center+half-1] on X/Z:
-  // snapshot their voxel types HERE, on the render thread (the only thread
-  // that mutates the world chunk map - install/evict), so the worker's
-  // per-voxel solid test is a plain array read with no map access (and no
-  // race with a concurrent install/evict). Missing chunks read as air.
-  const auto snapshotStart = std::chrono::steady_clock::now();
-  std::vector<std::vector<std::uint8_t>> chunkSnapshots;
-  chunkSnapshots.resize(static_cast<std::size_t>(side) * side);
-  for (std::uint32_t cz = 0; cz < side; ++cz) {
-    for (std::uint32_t cx = 0; cx < side; ++cx) {
-      if (const vv::voxel::Chunk* c = m_world->findChunk(
-              vv::voxel::ChunkCoord{firstChunkX + static_cast<int32_t>(cx),
-                                    firstChunkZ + static_cast<int32_t>(cz)})) {
-        chunkSnapshots[static_cast<std::size_t>(cz) * side + cx] =
-            c->voxelTypes();  // copy (the chunk may be evicted after)
-      }
-    }
-  }
-
-  const double snapshotMs = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() -
-                                snapshotStart)
-                                .count();
-
-  // The thread reads the SNAPSHOT (its own copy) and writes m_sdfPending,
-  // which the main thread touches only after m_sdfPendingReady flips.
-  m_sdfThread = std::thread(
-      [snapshots = std::move(chunkSnapshots), box, centerChunkX, centerChunkZ,
-       snapshotMs, this]() mutable {
-        // Pass 49: drop the empty sky above the terrain. The band contains
-        // every solid cell of the footprint, so every retained cell keeps its
-        // full-height argmin seed exactly (see SdfBoxGeometry::cropToBand):
-        // same picture, 14% fewer cells on the test terrain - and together
-        // with the seed pack fused into the build, ~25-30% less worker time
-        // per bake, while the upload drops from 18.9 MB to 16.2 MB.
-        const auto bandStart = std::chrono::steady_clock::now();
-        const std::uint32_t bandNy = vv::voxel::sdfBoxBandHeight(
-            box, snapshots, kVoxelSdfBandMargin);
-        vv::voxel::SdfBoxGeometry banded = box;
-        banded.cropToBand(bandNy);
-        const double bandMs = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - bandStart)
-                                  .count();
-        if (!banded.valid()) {
-          banded = box;  // never build an invalid window
-        }
-
-        const auto buildStart = std::chrono::steady_clock::now();
-        vv::voxel::SdfField sdf;
-        vv::voxel::buildSdfBoxField(banded, snapshots, sdf);
-        const double buildMs = std::chrono::duration<double, std::milli>(
-                                   std::chrono::steady_clock::now() - buildStart)
-                                   .count();
-        // The field ALREADY IS the shader's encoding (pass 49: u32 argmin
-        // seeds, kSdfEmptySeed = no solid in view, box layout
-        // x + y*nx + z*nx*ny), so the hand-over is a move - the old int32
-        // build + separate pack pass cost a full 19 MB traversal per bake.
-        // The CPU test pins this array against the shader's convention.
-        sdf.releaseSeeds(m_sdfPending.seeds);
-        m_sdfPending.boxX = banded.originX;
-        m_sdfPending.boxY = banded.originY;
-        m_sdfPending.boxZ = banded.originZ;
-        m_sdfPending.nx = banded.nx;
-        m_sdfPending.ny = banded.ny;
-        m_sdfPending.nz = banded.nz;
-        m_sdfPending.centerChunkX = centerChunkX;
-        m_sdfPending.centerChunkZ = centerChunkZ;
-        m_sdfPending.fullNy = box.ny;
-        // Pass 50: the packing the build used, so the shader can decode it.
-        const vv::voxel::SdfField::SeedBits bits = sdf.seedBits();
-        m_sdfPending.seedBitsX = static_cast<std::uint32_t>(bits.x);
-        m_sdfPending.seedBitsY = static_cast<std::uint32_t>(bits.y);
-        m_sdfPending.seedBitsZ = static_cast<std::uint32_t>(bits.z);
-        m_sdfPending.snapshotMs = snapshotMs;
-        m_sdfPending.bandMs = bandMs;
-        m_sdfPending.buildMs = buildMs;
-        m_sdfPendingReady.store(true, std::memory_order_release);
-      });
-}
-
-// Pass 49: does the live field still cover the camera with margin? If not,
-// aim the next build at the camera's CURRENT chunk. Never arms while a region
-// move is streaming: the box must be built from fully installed chunks (a
-// snapshot taken mid-stream reads the missing chunks as air, i.e. a field with
-// holes - and holes in an SDF read as "open space", so the shadows would go
-// light exactly where the new terrain is arriving).
-void VulkanRenderer::followSdfField(int32_t chunkX, int32_t chunkZ) {
-  if (!m_sdfShadows || !m_world || m_streamActive) {
-    return;
-  }
-  const bool needs =
-      !m_sdfFieldActive ||
-      vv::voxel::SdfHandover::needsRecenter(m_sdfActiveCenterX,
-                                            m_sdfActiveCenterZ, chunkX, chunkZ,
-                                            m_sdfMarginChunks);
-  if (!needs) {
-    return;
-  }
-  m_sdfWantValid = true;
-  m_sdfWantCenterX = chunkX;
-  m_sdfWantCenterZ = chunkZ;
-}
-
-void VulkanRenderer::ensureSdfField() {
-  if (!m_sdfShadows || !m_world) {
-    return;
-  }
-  // The box uniform and the seed buffer are a PAIR (pass 42): the shader
-  // resolves "which cell is this" from the box and indexes the seeds with it,
-  // so a box published next to another build's seeds shades a frame out of a
-  // field that describes different terrain - the owner's one-frame "chunks go
-  // dark". vv::voxel::SdfHandover owns the ordering (copy submitted without a
-  // wait, box published only once that copy's fence signals, field retried
-  // until it covers the camera's chunk); this is its driver.
-  vv::voxel::SdfHandover hand;
-  hand.buildRunning = m_sdfBuildRunning.load();
-  hand.buildReady = m_sdfPendingReady.load();
-  hand.uploadInFlight = m_sdfUploadInFlight;
-  hand.copyComplete =
-      m_sdfUploadInFlight && m_voxelResources.sdfUploadComplete(m_device);
-  hand.haveField = m_sdfFieldActive;
-  hand.wantValid = m_sdfWantValid;
-  hand.activeCenterX = m_sdfActiveCenterX;
-  hand.activeCenterZ = m_sdfActiveCenterZ;
-  hand.wantCenterX = m_sdfWantCenterX;
-  hand.wantCenterZ = m_sdfWantCenterZ;
-  hand.liveHalf = m_sdfLiveHalf;
-
-  switch (hand.step()) {
-    case vv::voxel::SdfHandover::Step::JoinAndUpload: {
-      // The build is done (ready is only set at the end, so this join returns
-      // immediately) and its copy goes onto the queue WITHOUT a wait: it rides
-      // behind every frame that resolved cells against the old box, which is
-      // what makes the publish below safe. Waiting here was the frame hitch
-      // the owner felt as "big latency when the SDFs get recomputed".
-      if (m_sdfThread.joinable()) {
-        m_sdfThread.join();
-      }
-      m_sdfBuildRunning = false;
-
-      // Same geometry the build used - a build from another config (or a
-      // half-installed world) can never publish a mismatched field.
-      const auto& cfg = m_voxelConfig;
-      const vv::voxel::SdfBoxGeometry box =
-          vv::voxel::SdfBoxGeometry::centeredOn(
-              m_sdfPending.centerChunkX, m_sdfPending.centerChunkZ,
-              vv::vulkan::VoxelResources::kSdfHalfChunks, cfg.chunkSizeX,
-              cfg.chunkSizeZ, cfg.worldHeight);
-      const uint32_t nx = box.nx;
-      const uint32_t nz = box.nz;
-      // Pass 49: the field is band-cropped, so ny is the BUILD's band height
-      // (0 < ny <= the full height) while the X/Z extent must still match the
-      // geometry this publish path can vouch for.
-      const bool dimsOk = m_sdfPending.nx == nx && m_sdfPending.nz == nz &&
-                          m_sdfPending.ny > 0 &&
-                          m_sdfPending.ny <= box.ny &&
-                          m_sdfPending.ny <= m_sdfPending.fullNy &&
-                          // Pass 50: the packing the shader will decode with
-                          // must be the one the field was built with.
-                          m_sdfPending.seedBitsX +
-                                  m_sdfPending.seedBitsY +
-                                  m_sdfPending.seedBitsZ <=
-                              static_cast<std::uint32_t>(
-                                  vv::voxel::kMaxSeedBits) &&
-                          m_sdfPending.seeds.size() ==
-                              static_cast<std::size_t>(m_sdfPending.nx) *
-                                  m_sdfPending.ny * m_sdfPending.nz;
-      if (dimsOk) {
-        std::string uploadError;
-        // The SPARE half: whatever the published box points at keeps holding
-        // exactly the seeds it describes until the new box goes live.
-        const std::uint32_t half = hand.uploadHalf();
-        const auto uploadStart = std::chrono::steady_clock::now();
-        if (!m_voxelResources.beginSdfUpload(
-                m_device, m_physicalDevice, m_commandPool, m_graphicsQueue,
-                m_sdfPending.seeds, half, m_sdfPending.boxX, m_sdfPending.boxY,
-                m_sdfPending.boxZ, m_sdfPending.nx, m_sdfPending.ny,
-                m_sdfPending.nz, uploadError)) {
-          std::fprintf(stderr, "[vulkan] SDF upload failed: %s\n",
-                       uploadError.c_str());
-        } else {
-          // The host-side staging copy of the (band-cropped) field. Timed for
-          // VV_PERF: this is render-thread time, so it is the only part of a
-          // bake the frame itself pays for; the fence wait inside is retired
-          // by construction (the caller never uploads twice without a publish).
-          m_sdfUploadMs = std::chrono::duration<double, std::milli>(
-                              std::chrono::steady_clock::now() - uploadStart)
-                              .count();
-          m_sdfUploadInFlight = true;
-          m_sdfUploadBox.boxX = m_sdfPending.boxX;
-          m_sdfUploadBox.boxY = m_sdfPending.boxY;
-          m_sdfUploadBox.boxZ = m_sdfPending.boxZ;
-          m_sdfUploadBox.nx = m_sdfPending.nx;
-          m_sdfUploadBox.ny = m_sdfPending.ny;
-          m_sdfUploadBox.nz = m_sdfPending.nz;
-          m_sdfUploadBox.seedBitsX = m_sdfPending.seedBitsX;
-          m_sdfUploadBox.seedBitsY = m_sdfPending.seedBitsY;
-          m_sdfUploadBox.seedBitsZ = m_sdfPending.seedBitsZ;
-          m_sdfUploadBox.centerChunkX = m_sdfPending.centerChunkX;
-          m_sdfUploadBox.centerChunkZ = m_sdfPending.centerChunkZ;
-          m_sdfUploadBox.half = half;
-        }
-      } else {
-        std::fprintf(
-            stderr,
-            "[vulkan] SDF build rejected (dims %ux%ux%u [band of %u] vs "
-            "%ux%ux%u)\n",
-            m_sdfPending.nx, m_sdfPending.ny, m_sdfPending.nz,
-            m_sdfPending.fullNy, nx, box.ny, nz);
-      }
-      m_sdfPendingReady = false;
-      break;
-    }
-    case vv::voxel::SdfHandover::Step::Publish: {
-      // The copy's fence signalled, and because that copy was queued behind
-      // them, so did every frame that read the old box: no dispatch can be
-      // resolving cells while the new pairing goes live.
-      m_sdfUploadInFlight = false;
-      m_voxelResources.writeSdfBox(
-          m_sdfUploadBox.boxX, m_sdfUploadBox.boxY, m_sdfUploadBox.boxZ,
-          m_sdfUploadBox.nx, m_sdfUploadBox.ny, m_sdfUploadBox.nz,
-          m_sdfUploadBox.seedBitsX, m_sdfUploadBox.seedBitsY,
-          m_sdfUploadBox.seedBitsZ, true, m_sdfUploadBox.half);
-      m_sdfLiveHalf = m_sdfUploadBox.half;
-      m_sdfFieldActive = true;
-      m_sdfActiveCenterX = m_sdfUploadBox.centerChunkX;
-      m_sdfActiveCenterZ = m_sdfUploadBox.centerChunkZ;
-      ++m_sdfBakeCount;
-      const auto publishedAt = std::chrono::steady_clock::now();
-      const double sinceLastS =
-          m_sdfLastPublishTime.time_since_epoch().count() == 0
-              ? 0.0
-              : std::chrono::duration<double>(publishedAt - m_sdfLastPublishTime)
-                    .count();
-      m_sdfLastPublishTime = publishedAt;
-      std::fprintf(stderr,
-                   "[vulkan] 3D voxel SDF active: %ux%ux%u cells at "
-                   "(%d,%d,%d) (chunk %d,%d)\n",
-                   m_sdfUploadBox.nx, m_sdfUploadBox.ny, m_sdfUploadBox.nz,
-                   m_sdfUploadBox.boxX, m_sdfUploadBox.boxY,
-                   m_sdfUploadBox.boxZ, m_sdfUploadBox.centerChunkX,
-                   m_sdfUploadBox.centerChunkZ);
-      if (m_perfEnabled) {
-        // Pass 49: the bake's own bookkeeping, so "the SDFs got recomputed"
-        // stops being a guess. Worker ms are off the render thread (they cost
-        // the frame only as CPU contention); upload ms and snapshot ms are
-        // render-thread time.
-        const std::uint64_t cells =
-            static_cast<std::uint64_t>(m_sdfUploadBox.nx) *
-            m_sdfUploadBox.ny * m_sdfUploadBox.nz;
-        std::fprintf(
-            stderr,
-            "[perf] SDF bake #%llu: %ux%ux%u of %u cells (%.1f MB seeds) at "
-            "chunk (%d,%d) | worker: band %.1f + build %.1f ms | render: "
-            "snapshot %.1f + upload %.1f ms | %.2f s since the previous "
-            "bake\n",
-            static_cast<unsigned long long>(m_sdfBakeCount),
-            m_sdfUploadBox.nx, m_sdfUploadBox.ny, m_sdfUploadBox.nz,
-            m_sdfPending.fullNy,
-            static_cast<double>(cells) * 4.0 / (1024.0 * 1024.0),
-            m_sdfUploadBox.centerChunkX, m_sdfUploadBox.centerChunkZ,
-            m_sdfPending.bandMs, m_sdfPending.buildMs, m_sdfPending.snapshotMs,
-            m_sdfUploadMs, sinceLastS);
-      }
-      break;
-    }
-    case vv::voxel::SdfHandover::Step::Relaunch: {
-      // No field yet, or a build the camera moved away from: the field must
-      // follow the camera's chunk instead of waiting for the next region move
-      // (that wait is what kept the newly streamed chunks on the hard 2.5D
-      // look for up to a crossing before the SDF shadows "appeared").
-      launchSdfBuild(m_sdfWantCenterX, m_sdfWantCenterZ);
-      break;
-    }
-    case vv::voxel::SdfHandover::Step::Idle:
-      break;
   }
 }
 
@@ -2288,30 +1877,21 @@ bool VulkanRenderer::createDescriptorSetLayout(std::string& outError) {
   blockHeightBinding.descriptorCount = 1;
   blockHeightBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
-  // 3D voxel SDF (pass 38, VV_SDF_SHADOWS=1): the argmin-seed storage
-  // buffer (binding 12) + the box geometry uniform (binding 13). Always
-  // bound (the buffers always exist); the shader only reads them when the
-  // box uniform's active flag is set.
-  VkDescriptorSetLayoutBinding sdfBufferBinding{};
-  sdfBufferBinding.binding = 12;
-  sdfBufferBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  sdfBufferBinding.descriptorCount = 1;
-  sdfBufferBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-  VkDescriptorSetLayoutBinding sdfBoxBinding{};
-  sdfBoxBinding.binding = 13;
-  sdfBoxBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  sdfBoxBinding.descriptorCount = 1;
-  sdfBoxBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+  VkDescriptorSetLayoutBinding skyLightBinding{};
+  skyLightBinding.binding = 12;
+  skyLightBinding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  skyLightBinding.descriptorCount = 1;
+  skyLightBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
 VkDescriptorSetLayoutBinding bindings[] = {
       voxelBufferBinding, outputBufferBinding, sceneBinding, chunkTableBinding,
       paletteBinding, heightBinding, farBinding, fadeBinding,
       textureArrayBinding, textureSamplerBinding, texInfoBinding,
-      blockHeightBinding, sdfBufferBinding, sdfBoxBinding};
+      blockHeightBinding, skyLightBinding};
 
   VkDescriptorSetLayoutCreateInfo info{};
   info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-  info.bindingCount = 14;
+  info.bindingCount = 13;
   info.pBindings = bindings;
 
   VkResult r = vkCreateDescriptorSetLayout(m_device, &info, nullptr,
@@ -2576,10 +2156,6 @@ bool VulkanRenderer::rebuildChunkRegion(int32_t centerChunkX,
   }
 
   m_regionCenter = vv::voxel::ChunkCoord{centerChunkX, centerChunkZ};
-  // The SDF field follows through followSdfField (pass 49), which runs every
-  // frame and therefore covers this synchronous path too - and only rebuilds
-  // once the camera has actually drifted past the live field's margin.
-
   // Rewrite the whole chunk table for the new region grid.
   std::vector<uint32_t> table(static_cast<size_t>(gridW) * gridH,
                               vv::vulkan::VoxelResources::kEmptySlot);
@@ -2712,223 +2288,83 @@ void VulkanRenderer::cleanupStorageResources() {
 bool VulkanRenderer::createDescriptorSet(std::string& outError) {
   VkDescriptorPoolSize poolSizes[4] = {};
   poolSizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  poolSizes[0].descriptorCount = 10;  // voxel atlas, output, chunk table,
-                                     // palette, column heights, far LOD,
-                                     // chunk fade, texture info table,
-                                     // block max heights (pass 30),
-                                     // 3D voxel SDF (pass 38)
+  poolSizes[0].descriptorCount = 10;
   poolSizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  poolSizes[1].descriptorCount = 2;  // scene + SDF box (pass 38)
+  poolSizes[1].descriptorCount = 1;
   poolSizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-  poolSizes[2].descriptorCount =
-      vv::voxel::kMaxVoxelTextures;  // bindless texture array capacity
+  poolSizes[2].descriptorCount = vv::voxel::kMaxVoxelTextures;
   poolSizes[3].type = VK_DESCRIPTOR_TYPE_SAMPLER;
   poolSizes[3].descriptorCount = 1;
-
   VkDescriptorPoolCreateInfo pool{};
   pool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
   pool.maxSets = 1;
   pool.poolSizeCount = 4;
   pool.pPoolSizes = poolSizes;
-
-  VkResult r =
-      vkCreateDescriptorPool(m_device, &pool, nullptr, &m_descriptorPool);
-  if (r != VK_SUCCESS) {
-    outError =
-        "Failed to create descriptor pool (" + utils::vkResultToString(r) + ").";
+  VkResult result = vkCreateDescriptorPool(m_device, &pool, nullptr, &m_descriptorPool);
+  if (result != VK_SUCCESS) {
+    outError = "Failed to create descriptor pool (" + utils::vkResultToString(result) + ").";
     return false;
   }
-
-  VkDescriptorSetAllocateInfo alloc{};
-  alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-  alloc.descriptorPool = m_descriptorPool;
-  alloc.descriptorSetCount = 1;
-  alloc.pSetLayouts = &m_descriptorSetLayout;
-
-  r = vkAllocateDescriptorSets(m_device, &alloc, &m_descriptorSet);
-  if (r != VK_SUCCESS) {
-    outError =
-        "Failed to allocate descriptor set (" + utils::vkResultToString(r) + ").";
+  VkDescriptorSetAllocateInfo allocation{};
+  allocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+  allocation.descriptorPool = m_descriptorPool;
+  allocation.descriptorSetCount = 1;
+  allocation.pSetLayouts = &m_descriptorSetLayout;
+  result = vkAllocateDescriptorSets(m_device, &allocation, &m_descriptorSet);
+  if (result != VK_SUCCESS) {
+    outError = "Failed to allocate descriptor set (" + utils::vkResultToString(result) + ").";
     return false;
   }
-
-  VkDescriptorBufferInfo bufferInfo{};
-  bufferInfo.buffer = m_voxelResources.voxelBuffer();
-  bufferInfo.offset = 0;
-  bufferInfo.range = VK_WHOLE_SIZE;
-
-  VkDescriptorBufferInfo outBufferInfo{};
-  outBufferInfo.buffer = m_outputBuffer;
-  outBufferInfo.offset = 0;
-  outBufferInfo.range = VK_WHOLE_SIZE;
-
+  VkDescriptorBufferInfo buffers[10] = {};
+  const VkBuffer bufferHandles[10] = {
+      m_voxelResources.voxelBuffer(), m_outputBuffer, m_voxelResources.chunkTableBuffer(),
+      m_voxelResources.paletteBuffer(), m_voxelResources.heightBuffer(), m_voxelResources.farBuffer(),
+      m_voxelResources.fadeBuffer(), m_voxelResources.voxelTexInfoBuffer(),
+      m_voxelResources.blockHeightBuffer(), m_voxelResources.skyLightBuffer()};
+  for (std::uint32_t index = 0; index < 10; ++index) {
+    buffers[index].buffer = bufferHandles[index];
+    buffers[index].range = VK_WHOLE_SIZE;
+  }
   VkDescriptorBufferInfo sceneInfo{};
   sceneInfo.buffer = m_sceneUniform.buffer();
-  sceneInfo.offset = 0;
   sceneInfo.range = sizeof(vv::render::SceneUBO);
-
-  VkDescriptorBufferInfo chunkTableInfo{};
-  chunkTableInfo.buffer = m_voxelResources.chunkTableBuffer();
-  chunkTableInfo.offset = 0;
-  chunkTableInfo.range = VK_WHOLE_SIZE;
-
-  VkDescriptorBufferInfo paletteInfo{};
-  paletteInfo.buffer = m_voxelResources.paletteBuffer();
-  paletteInfo.offset = 0;
-  paletteInfo.range = VK_WHOLE_SIZE;
-
-  VkDescriptorBufferInfo heightInfo{};
-  heightInfo.buffer = m_voxelResources.heightBuffer();
-  heightInfo.offset = 0;
-  heightInfo.range = VK_WHOLE_SIZE;
-
-  VkDescriptorBufferInfo farInfo{};
-  farInfo.buffer = m_voxelResources.farBuffer();
-  farInfo.offset = 0;
-  farInfo.range = VK_WHOLE_SIZE;
-
-  VkWriteDescriptorSet writes[14] = {};
-  writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[0].dstSet = m_descriptorSet;
-  writes[0].dstBinding = 0;
-  writes[0].descriptorCount = 1;
-  writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[0].pBufferInfo = &bufferInfo;
-
-  writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[1].dstSet = m_descriptorSet;
-  writes[1].dstBinding = 1;
-  writes[1].descriptorCount = 1;
-  writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[1].pBufferInfo = &outBufferInfo;
-
-  writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[2].dstSet = m_descriptorSet;
-  writes[2].dstBinding = 2;
-  writes[2].descriptorCount = 1;
-  writes[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  writes[2].pBufferInfo = &sceneInfo;
-
-  writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[3].dstSet = m_descriptorSet;
-  writes[3].dstBinding = 3;
-  writes[3].descriptorCount = 1;
-  writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[3].pBufferInfo = &chunkTableInfo;
-
-  writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[4].dstSet = m_descriptorSet;
-  writes[4].dstBinding = 4;
-  writes[4].descriptorCount = 1;
-  writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[4].pBufferInfo = &paletteInfo;
-
-  writes[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[5].dstSet = m_descriptorSet;
-  writes[5].dstBinding = 5;
-  writes[5].descriptorCount = 1;
-  writes[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[5].pBufferInfo = &heightInfo;
-
-  writes[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[6].dstSet = m_descriptorSet;
-  writes[6].dstBinding = 6;
-  writes[6].descriptorCount = 1;
-  writes[6].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[6].pBufferInfo = &farInfo;
-
-  VkDescriptorBufferInfo fadeInfo{};
-  fadeInfo.buffer = m_voxelResources.fadeBuffer();
-  fadeInfo.offset = 0;
-  fadeInfo.range = VK_WHOLE_SIZE;
-
-  writes[7].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[7].dstSet = m_descriptorSet;
-  writes[7].dstBinding = 7;
-  writes[7].descriptorCount = 1;
-  writes[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[7].pBufferInfo = &fadeInfo;
-
-  // Bindless voxel textures: one image view per VoxelType (binding 8)
-  // plus the shared sampler (binding 9).
-  // Bind the loaded images; unused capacity slots get the white dummy
-  // view so every array element is a valid descriptor.
-  const uint32_t textureCount = m_voxelResources.voxelTextureCount();
-  std::vector<VkDescriptorImageInfo> textureInfos(
-      vv::voxel::kMaxVoxelTextures);
-  for (uint32_t i = 0; i < vv::voxel::kMaxVoxelTextures; ++i) {
-    textureInfos[i].sampler = VK_NULL_HANDLE;
-    textureInfos[i].imageView = m_voxelResources.voxelTextureView(
-        i < textureCount ? i : 0u);
-    textureInfos[i].imageLayout =
-        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  VkWriteDescriptorSet writes[13] = {};
+  const std::uint32_t storageBindings[10] = {0, 1, 3, 4, 5, 6, 7, 10, 11, 12};
+  for (std::uint32_t index = 0; index < 10; ++index) {
+    writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[index].dstSet = m_descriptorSet;
+    writes[index].dstBinding = storageBindings[index];
+    writes[index].descriptorCount = 1;
+    writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[index].pBufferInfo = &buffers[index];
   }
-  writes[8].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[8].dstSet = m_descriptorSet;
-  writes[8].dstBinding = 8;
-  writes[8].descriptorCount = vv::voxel::kMaxVoxelTextures;
-  writes[8].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-  writes[8].pImageInfo = textureInfos.data();
-
-  VkDescriptorImageInfo samplerInfo{};
-  samplerInfo.sampler = m_voxelResources.voxelSampler();
-  samplerInfo.imageView = VK_NULL_HANDLE;
-  samplerInfo.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  writes[9].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[9].dstSet = m_descriptorSet;
-  writes[9].dstBinding = 9;
-  writes[9].descriptorCount = 1;
-  writes[9].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-  writes[9].pImageInfo = &samplerInfo;
-
-  VkDescriptorBufferInfo texInfoInfo{};
-  texInfoInfo.buffer = m_voxelResources.voxelTexInfoBuffer();
-  texInfoInfo.offset = 0;
-  texInfoInfo.range = VK_WHOLE_SIZE;
   writes[10].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
   writes[10].dstSet = m_descriptorSet;
-  writes[10].dstBinding = 10;
+  writes[10].dstBinding = 2;
   writes[10].descriptorCount = 1;
-  writes[10].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[10].pBufferInfo = &texInfoInfo;
-
-  // Block max-height atlas (pass 30; binding 11).
-  VkDescriptorBufferInfo blockHeightInfo{};
-  blockHeightInfo.buffer = m_voxelResources.blockHeightBuffer();
-  blockHeightInfo.offset = 0;
-  blockHeightInfo.range = VK_WHOLE_SIZE;
+  writes[10].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+  writes[10].pBufferInfo = &sceneInfo;
+  const uint32_t textureCount = m_voxelResources.voxelTextureCount();
+  std::vector<VkDescriptorImageInfo> textureInfos(vv::voxel::kMaxVoxelTextures);
+  for (uint32_t index = 0; index < vv::voxel::kMaxVoxelTextures; ++index) {
+    textureInfos[index].imageView = m_voxelResources.voxelTextureView(index < textureCount ? index : 0u);
+    textureInfos[index].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  }
   writes[11].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
   writes[11].dstSet = m_descriptorSet;
-  writes[11].dstBinding = 11;
-  writes[11].descriptorCount = 1;
-  writes[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[11].pBufferInfo = &blockHeightInfo;
-
-  // 3D voxel SDF (pass 38; bindings 12 + 13). Always bound (the buffers
-  // always exist); the shader reads them only when the box uniform's
-  // active flag is set.
-  VkDescriptorBufferInfo sdfInfo{};
-  sdfInfo.buffer = m_voxelResources.sdfBuffer();
-  sdfInfo.offset = 0;
-  sdfInfo.range = VK_WHOLE_SIZE;
+  writes[11].dstBinding = 8;
+  writes[11].descriptorCount = vv::voxel::kMaxVoxelTextures;
+  writes[11].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+  writes[11].pImageInfo = textureInfos.data();
+  VkDescriptorImageInfo samplerInfo{};
+  samplerInfo.sampler = m_voxelResources.voxelSampler();
   writes[12].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
   writes[12].dstSet = m_descriptorSet;
-  writes[12].dstBinding = 12;
+  writes[12].dstBinding = 9;
   writes[12].descriptorCount = 1;
-  writes[12].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-  writes[12].pBufferInfo = &sdfInfo;
-  VkDescriptorBufferInfo sdfBoxInfo{};
-  sdfBoxInfo.buffer = m_voxelResources.sdfBoxBuffer();
-  sdfBoxInfo.offset = 0;
-  sdfBoxInfo.range = vv::vulkan::VoxelResources::kSdfBoxUniformBytes;
-  writes[13].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-  writes[13].dstSet = m_descriptorSet;
-  writes[13].dstBinding = 13;
-  writes[13].descriptorCount = 1;
-  writes[13].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-  writes[13].pBufferInfo = &sdfBoxInfo;
-
-  vkUpdateDescriptorSets(m_device, 14, writes, 0, nullptr);
+  writes[12].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+  writes[12].pImageInfo = &samplerInfo;
+  vkUpdateDescriptorSets(m_device, 13, writes, 0, nullptr);
   return true;
 }
 
@@ -3129,16 +2565,12 @@ bool VulkanRenderer::recordCommandBuffer(VkCommandBuffer cmd,
   preComputeBarriers[3].offset = 0;
   preComputeBarriers[3].size = VK_WHOLE_SIZE;
 
-  // SDF box geometry (pass 38; binding 13): mapped-memory writes from the
-  // SDF upload must be visible to the compute stage before the dispatch.
-  // (The SDF storage buffer itself (binding 12) needs no barrier - its
-  // upload is fence-scoped and lands before the frame starts.)
   preComputeBarriers[4].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-  preComputeBarriers[4].srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
-  preComputeBarriers[4].dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+  preComputeBarriers[4].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  preComputeBarriers[4].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
   preComputeBarriers[4].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
   preComputeBarriers[4].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  preComputeBarriers[4].buffer = m_voxelResources.sdfBoxBuffer();
+  preComputeBarriers[4].buffer = m_voxelResources.skyLightBuffer();
   preComputeBarriers[4].offset = 0;
   preComputeBarriers[4].size = VK_WHOLE_SIZE;
 
@@ -3160,8 +2592,8 @@ bool VulkanRenderer::recordCommandBuffer(VkCommandBuffer cmd,
   vv::render::PushConstants push{};
   push.screen = glm::uvec4(m_swapchainExtent.width, m_swapchainExtent.height,
                            isBgra, m_frameCounter);
-  push.camera = glm::vec4(m_camera.tanHalfFovRadians(), m_fogDensity, 0.0f,
-                          m_shadowJitter);
+  push.camera = glm::vec4(m_camera.tanHalfFovRadians(), m_fogDensity,
+                          static_cast<float>(m_voxelResources.slotCount()), 0.0f);
   push.chunkSize =
       glm::uvec4(m_voxelConfig.chunkSizeX, m_voxelConfig.worldHeight,
                  m_voxelConfig.chunkSizeZ, m_voxelConfig.maxTraceSteps);

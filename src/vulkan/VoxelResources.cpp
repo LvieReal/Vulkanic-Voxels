@@ -42,6 +42,17 @@ bool VoxelResources::create(VkDevice device, VkPhysicalDevice physicalDevice,
 		return false;
 	}
 
+	m_skyLightSlotWords = (voxelsPerChunk + 7u) / 8u;
+	const VkDeviceSize skyLightBytes = static_cast<VkDeviceSize>(m_slotCount) * m_skyLightSlotWords * 4u;
+	if (!utils::createBuffer(device, physicalDevice, skyLightBytes,
+										VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+											VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+										VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+										m_skyLightBuffer, m_skyLightMemory, outError)) {
+		cleanup(device);
+		return false;
+	}
+
 	// Column height atlas (see class comment). One slot per chunk, u16 per
 	// column packed two-per-u32.
 	m_heightSlotWords =
@@ -128,57 +139,6 @@ bool VoxelResources::create(VkDevice device, VkPhysicalDevice physicalDevice,
 			cleanup(device);
 			return false;
 		}
-	}
-
-	// 3D voxel SDF (pass 38, VV_SDF_SHADOWS=1; binding 12 + 13): the
-	// argmin-seed storage buffer (one u32 per SDF-box cell) + the box
-	// geometry uniform. Always created (like the far buffer) so the
-	// bindings are valid; the shader only reads them when the box
-	// uniform's active flag is set (VV_SDF_SHADOWS=1 AND a field uploaded).
-	// Box = 2*kSdfHalfChunks chunks on X/Z, full world height on Y.
-	{
-		const std::uint64_t sdfNx =
-				2u * kSdfHalfChunks * static_cast<std::uint64_t>(config.chunkSizeX);
-		const std::uint64_t sdfNy =
-				static_cast<std::uint64_t>(config.worldHeight);
-		const std::uint64_t sdfNz =
-				2u * kSdfHalfChunks * static_cast<std::uint64_t>(config.chunkSizeZ);
-		m_sdfCells = sdfNx * sdfNy * sdfNz;
-		// Two halves (pass 42): the copy fills the one no live box points at.
-		const VkDeviceSize sdfBytes =
-				static_cast<VkDeviceSize>(m_sdfCells) * 4u * vv::voxel::kSdfHalves;
-		if (!utils::createBuffer(device, physicalDevice, sdfBytes,
-								VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-								VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-								VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-								m_sdfBuffer, m_sdfMemory, outError)) {
-			cleanup(device);
-			return false;
-		}
-		// Box-geometry uniform (binding 13): ivec4 box + uvec4 dims +
-		// uvec4 seedBits (pass 50 added the seed packing bits).
-		// HOST_VISIBLE + COHERENT: written from mapped memory.
-		// Starts INACTIVE (box.w = -1) so the shader uses the 2.5D
-		// fallback until a field is uploaded.
-		const VkDeviceSize sdfBoxBytes = kSdfBoxUniformBytes;
-		if (!utils::createBuffer(device, physicalDevice, sdfBoxBytes,
-								VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-								VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-								VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-								m_sdfBoxBuffer, m_sdfBoxMemory, outError)) {
-			cleanup(device);
-			return false;
-		}
-		VkResult sbr = vkMapMemory(device, m_sdfBoxMemory, 0, VK_WHOLE_SIZE, 0,
-								 &m_mappedSdfBox);
-		if (sbr != VK_SUCCESS || m_mappedSdfBox == nullptr) {
-			outError = "Failed to map the SDF box uniform.";
-			cleanup(device);
-			return false;
-		}
-		std::memset(m_mappedSdfBox, 0, static_cast<std::size_t>(sdfBoxBytes));
-		std::int32_t* boxI = static_cast<std::int32_t*>(m_mappedSdfBox);
-		boxI[3] = -1;  // box.w = inactive
 	}
 
 	// Triple-buffered (kTableHalves, see header): region swaps write the
@@ -647,339 +607,202 @@ bool VoxelResources::createVoxelTextures(
 	return true;
 }
 
-bool VoxelResources::uploadChunks(VkDevice device,
-																	VkPhysicalDevice physicalDevice,
-																	VkCommandPool commandPool, VkQueue queue,
-																	const std::vector<ChunkUpload>& uploads,
-																	std::string& outError) {
+bool VoxelResources::uploadChunks(VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool, VkQueue queue, const std::vector<ChunkUpload>& uploads, std::string& outError) {
 	if (uploads.empty()) {
 		return true;
 	}
-
-	VkDeviceSize totalBytes = 0;
 	for (const ChunkUpload& upload : uploads) {
-		if (upload.chunk == nullptr || upload.slot >= m_slotCount) {
+		if (upload.chunk == nullptr || upload.slot >= m_slotCount || upload.chunk->heightMapWordStride() != m_heightSlotWords || upload.chunk->blockHeightWordStride() != m_blockHeightSlotWords || upload.chunk->skyLightWordStride() != m_skyLightSlotWords) {
 			outError = "Invalid chunk upload request.";
 			return false;
 		}
-		if (upload.chunk->heightMapWordStride() != m_heightSlotWords) {
-			outError = "Chunk heightmap stride does not match the atlas.";
-			return false;
-		}
-		totalBytes += static_cast<VkDeviceSize>(m_slotByteStride) +
-			              static_cast<VkDeviceSize>(m_heightSlotWords) * 4u +
-			              static_cast<VkDeviceSize>(m_blockHeightSlotWords) * 4u;
 	}
-
-	// Wait for in-flight frames before mutating the atlas; region updates are
-	// rare (chunk border crossings), so a queue idle here is acceptable.
+	const VkDeviceSize voxelBytes = static_cast<VkDeviceSize>(m_slotByteStride);
+	const VkDeviceSize heightBytes = static_cast<VkDeviceSize>(m_heightSlotWords) * 4u;
+	const VkDeviceSize blockBytes = static_cast<VkDeviceSize>(m_blockHeightSlotWords) * 4u;
+	const VkDeviceSize skyLightBytes = static_cast<VkDeviceSize>(m_skyLightSlotWords) * 4u;
+	const VkDeviceSize count = static_cast<VkDeviceSize>(uploads.size());
+	const VkDeviceSize totalBytes = count * (voxelBytes + heightBytes + blockBytes + skyLightBytes);
 	vkDeviceWaitIdle(device);
-
 	VkBuffer stagingBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
-	if (!utils::createBuffer(device, physicalDevice, totalBytes,
-													 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-													 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-															 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-													 stagingBuffer, stagingMemory, outError)) {
+	if (!utils::createBuffer(device, physicalDevice, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, stagingBuffer, stagingMemory, outError)) {
 		return false;
 	}
-
 	void* mapped = nullptr;
-	VkResult r = vkMapMemory(device, stagingMemory, 0, VK_WHOLE_SIZE, 0, &mapped);
-	if (r != VK_SUCCESS || mapped == nullptr) {
+	if (vkMapMemory(device, stagingMemory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || mapped == nullptr) {
 		outError = "Failed to map chunk staging memory.";
 		vkDestroyBuffer(device, stagingBuffer, nullptr);
 		vkFreeMemory(device, stagingMemory, nullptr);
 		return false;
 	}
-
 	std::memset(mapped, 0, static_cast<std::size_t>(totalBytes));
-	{
-		// Staging layout: [voxel data for all uploads][heightmaps for all
-		// uploads][block maxima for all uploads], so each section is
-		// copied with contiguous per-upload regions.
-		std::size_t voxelOffset = 0;
-		std::size_t heightOffset =
-				static_cast<std::size_t>(m_slotByteStride) * uploads.size();
-		const std::size_t heightBytesPerSlot =
-				static_cast<std::size_t>(m_heightSlotWords) * 4u;
-		std::size_t blockOffset = heightOffset +
-		        heightBytesPerSlot * uploads.size();
-		const std::size_t blockBytesPerSlot =
-		        static_cast<std::size_t>(m_blockHeightSlotWords) * 4u;
-		for (const ChunkUpload& upload : uploads) {
-			const auto& types = upload.chunk->voxelTypes();
-			std::memcpy(static_cast<std::uint8_t*>(mapped) + voxelOffset,
-									types.data(), types.size());
-			voxelOffset += static_cast<std::size_t>(m_slotByteStride);
-
-			const auto& heights = upload.chunk->heightMapWords();
-			std::memcpy(static_cast<std::uint8_t*>(mapped) + heightOffset,
-									heights.data(), heights.size() * sizeof(std::uint32_t));
-			heightOffset += heightBytesPerSlot;
-			const auto& blocks = upload.chunk->blockHeightMapWords();
-			std::memcpy(static_cast<std::uint8_t*>(mapped) + blockOffset,
-			            blocks.data(),
-			            blocks.size() * sizeof(std::uint32_t));
-			blockOffset += blockBytesPerSlot;
-		}
+	auto* bytes = static_cast<std::uint8_t*>(mapped);
+	VkDeviceSize voxelOffset = 0;
+	VkDeviceSize heightOffset = count * voxelBytes;
+	VkDeviceSize blockOffset = heightOffset + count * heightBytes;
+	VkDeviceSize skyLightOffset = blockOffset + count * blockBytes;
+	std::vector<VkBufferCopy> voxelRegions;
+	std::vector<VkBufferCopy> heightRegions;
+	std::vector<VkBufferCopy> blockRegions;
+	std::vector<VkBufferCopy> skyLightRegions;
+	for (const ChunkUpload& upload : uploads) {
+		const auto& types = upload.chunk->voxelTypes();
+		const auto& heights = upload.chunk->heightMapWords();
+		const auto& blocks = upload.chunk->blockHeightMapWords();
+		const auto& skyLight = upload.chunk->skyLightWords();
+		std::memcpy(bytes + voxelOffset, types.data(), types.size());
+		std::memcpy(bytes + heightOffset, heights.data(), heights.size() * sizeof(std::uint32_t));
+		std::memcpy(bytes + blockOffset, blocks.data(), blocks.size() * sizeof(std::uint32_t));
+		std::memcpy(bytes + skyLightOffset, skyLight.data(), skyLight.size() * sizeof(std::uint32_t));
+		voxelRegions.push_back({voxelOffset, static_cast<VkDeviceSize>(upload.slot) * voxelBytes, voxelBytes});
+		heightRegions.push_back({heightOffset, static_cast<VkDeviceSize>(upload.slot) * heightBytes, heightBytes});
+		blockRegions.push_back({blockOffset, static_cast<VkDeviceSize>(upload.slot) * blockBytes, blockBytes});
+		skyLightRegions.push_back({skyLightOffset, static_cast<VkDeviceSize>(upload.slot) * skyLightBytes, skyLightBytes});
+		voxelOffset += voxelBytes;
+		heightOffset += heightBytes;
+		blockOffset += blockBytes;
+		skyLightOffset += skyLightBytes;
 	}
 	vkUnmapMemory(device, stagingMemory);
-
-	VkCommandBuffer cmd = VK_NULL_HANDLE;
-	VkCommandBufferAllocateInfo alloc{};
-	alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	alloc.commandPool = commandPool;
-	alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	alloc.commandBufferCount = 1;
-	r = vkAllocateCommandBuffers(device, &alloc, &cmd);
-	if (r != VK_SUCCESS) {
+	VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+	VkCommandBufferAllocateInfo allocation{};
+	allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocation.commandPool = commandPool;
+	allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocation.commandBufferCount = 1;
+	if (vkAllocateCommandBuffers(device, &allocation, &commandBuffer) != VK_SUCCESS) {
 		outError = "Failed to allocate chunk upload command buffer.";
 		vkDestroyBuffer(device, stagingBuffer, nullptr);
 		vkFreeMemory(device, stagingMemory, nullptr);
 		return false;
 	}
-
 	VkCommandBufferBeginInfo begin{};
 	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	if (vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
+	if (vkBeginCommandBuffer(commandBuffer, &begin) != VK_SUCCESS) {
 		outError = "Failed to begin chunk upload command buffer.";
-		vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+		vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
 		vkDestroyBuffer(device, stagingBuffer, nullptr);
 		vkFreeMemory(device, stagingMemory, nullptr);
 		return false;
 	}
-
-	// Two SEPARATE copy commands: voxel data -> voxel atlas, heightmaps ->
-	// height atlas. The regions must never be mixed into one call: a region's
-	// destination BUFFER is chosen by the call, not by the region struct.
-	// (Pass 3.0 shipped them mixed into one vkCmdCopyBuffer targeting the
-	// voxel atlas: heightmap bytes landed in the first 2 KB of every chunk
-	// slot and the height buffer stayed uninitialized -> every column read
-	// bound 0 -> every ray was air-skipped -> "voxels disappeared".)
-	std::vector<VkBufferCopy> voxelRegions;
-	std::vector<VkBufferCopy> heightRegions;
-	std::vector<VkBufferCopy> blockRegions;
-	voxelRegions.reserve(uploads.size());
-	blockRegions.reserve(uploads.size());
-	heightRegions.reserve(uploads.size());
-	{
-		VkDeviceSize voxelOffset = 0;
-		VkDeviceSize heightOffset =
-				static_cast<VkDeviceSize>(m_slotByteStride) *
-				static_cast<VkDeviceSize>(uploads.size());
-		const VkDeviceSize heightBytesPerSlot =
-				static_cast<VkDeviceSize>(m_heightSlotWords) * 4u;
-		VkDeviceSize blockOffset = heightOffset +
-		        heightBytesPerSlot *
-		                static_cast<VkDeviceSize>(uploads.size());
-		const VkDeviceSize blockBytesPerSlot =
-		        static_cast<VkDeviceSize>(m_blockHeightSlotWords) * 4u;
-		for (const ChunkUpload& upload : uploads) {
-			VkBufferCopy voxelRegion{};
-			voxelRegion.srcOffset = voxelOffset;
-			voxelRegion.dstOffset =
-					static_cast<VkDeviceSize>(upload.slot) * m_slotByteStride;
-			voxelRegion.size = static_cast<VkDeviceSize>(m_slotByteStride);
-			voxelRegions.push_back(voxelRegion);
-			voxelOffset += static_cast<VkDeviceSize>(m_slotByteStride);
-
-			VkBufferCopy heightRegion{};
-			heightRegion.srcOffset = heightOffset;
-			heightRegion.dstOffset =
-					static_cast<VkDeviceSize>(upload.slot) * heightBytesPerSlot;
-			heightRegion.size = heightBytesPerSlot;
-			heightRegions.push_back(heightRegion);
-			heightOffset += heightBytesPerSlot;
-
-			VkBufferCopy blockRegion{};
-			blockRegion.srcOffset = blockOffset;
-			blockRegion.dstOffset =
-					static_cast<VkDeviceSize>(upload.slot) * blockBytesPerSlot;
-			blockRegion.size = blockBytesPerSlot;
-			blockRegions.push_back(blockRegion);
-			blockOffset += blockBytesPerSlot;
-		}
-	}
-	vkCmdCopyBuffer(cmd, stagingBuffer, m_voxelBuffer,
-								 static_cast<std::uint32_t>(voxelRegions.size()),
-								 voxelRegions.data());
-	vkCmdCopyBuffer(cmd, stagingBuffer, m_heightBuffer,
-	                static_cast<std::uint32_t>(heightRegions.size()),
-	                heightRegions.data());
-	vkCmdCopyBuffer(cmd, stagingBuffer, m_blockHeightBuffer,
-	                static_cast<std::uint32_t>(blockRegions.size()),
-	                blockRegions.data());
-
-	if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
+	vkCmdCopyBuffer(commandBuffer, stagingBuffer, m_voxelBuffer, static_cast<std::uint32_t>(voxelRegions.size()), voxelRegions.data());
+	vkCmdCopyBuffer(commandBuffer, stagingBuffer, m_heightBuffer, static_cast<std::uint32_t>(heightRegions.size()), heightRegions.data());
+	vkCmdCopyBuffer(commandBuffer, stagingBuffer, m_blockHeightBuffer, static_cast<std::uint32_t>(blockRegions.size()), blockRegions.data());
+	vkCmdCopyBuffer(commandBuffer, stagingBuffer, m_skyLightBuffer, static_cast<std::uint32_t>(skyLightRegions.size()), skyLightRegions.data());
+	if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
 		outError = "Failed to end chunk upload command buffer.";
-		vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+		vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
 		vkDestroyBuffer(device, stagingBuffer, nullptr);
 		vkFreeMemory(device, stagingMemory, nullptr);
 		return false;
 	}
-
 	VkSubmitInfo submit{};
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.commandBufferCount = 1;
-	submit.pCommandBuffers = &cmd;
-	r = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
-	if (r == VK_SUCCESS) {
+	submit.pCommandBuffers = &commandBuffer;
+	const VkResult result = vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE);
+	if (result == VK_SUCCESS) {
 		vkQueueWaitIdle(queue);
 	}
-
-	vkFreeCommandBuffers(device, commandPool, 1, &cmd);
+	vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
 	vkDestroyBuffer(device, stagingBuffer, nullptr);
 	vkFreeMemory(device, stagingMemory, nullptr);
-
-	if (r != VK_SUCCESS) {
+	if (result != VK_SUCCESS) {
 		outError = "Failed to submit chunk uploads.";
 		return false;
 	}
 	return true;
 }
 
-bool VoxelResources::uploadChunksStreaming(
-		VkDevice device, VkPhysicalDevice physicalDevice,
-		VkCommandPool commandPool, VkQueue queue, const ChunkUpload& upload,
-		std::string& outError) {
-	if (upload.chunk == nullptr || upload.slot >= m_slotCount) {
+bool VoxelResources::uploadChunksStreaming(VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool, VkQueue queue, const ChunkUpload& upload, std::string& outError) {
+	if (upload.chunk == nullptr || upload.slot >= m_slotCount || upload.chunk->heightMapWordStride() != m_heightSlotWords || upload.chunk->blockHeightWordStride() != m_blockHeightSlotWords || upload.chunk->skyLightWordStride() != m_skyLightSlotWords) {
 		outError = "Invalid streaming chunk upload request.";
 		return false;
 	}
-	if (upload.chunk->heightMapWordStride() != m_heightSlotWords) {
-		outError = "Chunk heightmap stride does not match the atlas.";
-		return false;
-	}
-
-	// Lazily create BOTH sets of the double-buffered upload resources
-	// (staging + command buffer + fence each): uploads alternate so the
-	// pre-write wait targets a submit TWO uploads old - always retired.
+	const VkDeviceSize voxelBytes = static_cast<VkDeviceSize>(m_slotByteStride);
+	const VkDeviceSize heightBytes = static_cast<VkDeviceSize>(m_heightSlotWords) * 4u;
+	const VkDeviceSize blockBytes = static_cast<VkDeviceSize>(m_blockHeightSlotWords) * 4u;
+	const VkDeviceSize skyLightBytes = static_cast<VkDeviceSize>(m_skyLightSlotWords) * 4u;
+	const VkDeviceSize totalBytes = voxelBytes + heightBytes + blockBytes + skyLightBytes;
 	if (m_streamStaging[0] == VK_NULL_HANDLE) {
-		const VkDeviceSize bytes = static_cast<VkDeviceSize>(m_slotByteStride) +
-				static_cast<VkDeviceSize>(m_heightSlotWords) * 4u +
-				static_cast<VkDeviceSize>(m_blockHeightSlotWords) * 4u;
-		for (std::uint32_t k = 0; k < 2; ++k) {
-			if (!utils::createBuffer(device, physicalDevice, bytes,
-														 VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-														 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-																 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-														 m_streamStaging[k],
-														 m_streamStagingMemory[k], outError)) {
+		for (std::uint32_t index = 0; index < 2; ++index) {
+			if (!utils::createBuffer(device, physicalDevice, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, m_streamStaging[index], m_streamStagingMemory[index], outError)) {
 				return false;
 			}
-			VkResult r = vkMapMemory(device, m_streamStagingMemory[k], 0,
-														VK_WHOLE_SIZE, 0, &m_streamStagingMapped[k]);
-			if (r != VK_SUCCESS || m_streamStagingMapped[k] == nullptr) {
+			if (vkMapMemory(device, m_streamStagingMemory[index], 0, VK_WHOLE_SIZE, 0, &m_streamStagingMapped[index]) != VK_SUCCESS || m_streamStagingMapped[index] == nullptr) {
 				outError = "Failed to map streaming staging memory.";
 				return false;
 			}
-			VkCommandBufferAllocateInfo alloc{};
-			alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-			alloc.commandPool = commandPool;
-			alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-			alloc.commandBufferCount = 1;
-			r = vkAllocateCommandBuffers(device, &alloc, &m_streamCmd[k]);
-			if (r != VK_SUCCESS) {
+			VkCommandBufferAllocateInfo allocation{};
+			allocation.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+			allocation.commandPool = commandPool;
+			allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+			allocation.commandBufferCount = 1;
+			if (vkAllocateCommandBuffers(device, &allocation, &m_streamCmd[index]) != VK_SUCCESS) {
 				outError = "Failed to allocate streaming command buffer.";
 				return false;
 			}
 			VkFenceCreateInfo fence{};
 			fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
 			fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-			r = vkCreateFence(device, &fence, nullptr, &m_streamFence[k]);
-			if (r != VK_SUCCESS) {
+			if (vkCreateFence(device, &fence, nullptr, &m_streamFence[index]) != VK_SUCCESS) {
 				outError = "Failed to create streaming upload fence.";
 				return false;
 			}
 		}
 		m_streamCommandPool = commandPool;
 	}
-
-	// Use the slot the previous upload did NOT use; wait its fence only if
-	// pending (that submit is two uploads old - long retired, so this
-	// normally costs nothing).
-	const std::uint32_t idx = m_streamParity ^ 1u;
-	if (m_streamFencePending[idx]) {
-		vkWaitForFences(device, 1, &m_streamFence[idx], VK_TRUE, UINT64_MAX);
-		m_streamFencePending[idx] = false;
+	const std::uint32_t index = m_streamParity ^ 1u;
+	if (m_streamFencePending[index]) {
+		vkWaitForFences(device, 1, &m_streamFence[index], VK_TRUE, UINT64_MAX);
+		m_streamFencePending[index] = false;
 	}
-	// The fences are created SIGNALED so the first wait in a slot returns
-	// immediately, and a signaled fence must be reset before it is submitted
-	// again (VUID-vkQueueSubmit-fence-00063). Resetting here - rather than
-	// inside the pending branch - covers the first submit in each slot too.
-	vkResetFences(device, 1, &m_streamFence[idx]);
-
-	// Staging layout: [voxel bytes][heightmap words][block maxima].
+	vkResetFences(device, 1, &m_streamFence[index]);
+	auto* bytes = static_cast<std::uint8_t*>(m_streamStagingMapped[index]);
 	const auto& types = upload.chunk->voxelTypes();
-	std::memcpy(m_streamStagingMapped[idx], types.data(), types.size());
 	const auto& heights = upload.chunk->heightMapWords();
-	std::memcpy(static_cast<std::uint8_t*>(m_streamStagingMapped[idx]) +
-								static_cast<std::size_t>(m_slotByteStride),
-					heights.data(), heights.size() * sizeof(std::uint32_t));
 	const auto& blocks = upload.chunk->blockHeightMapWords();
-	std::memcpy(static_cast<std::uint8_t*>(m_streamStagingMapped[idx]) +
-	                    static_cast<std::size_t>(m_slotByteStride) +
-	                    static_cast<std::size_t>(m_heightSlotWords) * 4u,
-	            blocks.data(), blocks.size() * sizeof(std::uint32_t));
-
-	VkResult r = vkResetCommandBuffer(m_streamCmd[idx], 0);
-	if (r != VK_SUCCESS) {
+	const auto& skyLight = upload.chunk->skyLightWords();
+	std::memset(bytes, 0, static_cast<std::size_t>(totalBytes));
+	std::memcpy(bytes, types.data(), types.size());
+	std::memcpy(bytes + voxelBytes, heights.data(), heights.size() * sizeof(std::uint32_t));
+	std::memcpy(bytes + voxelBytes + heightBytes, blocks.data(), blocks.size() * sizeof(std::uint32_t));
+	std::memcpy(bytes + voxelBytes + heightBytes + blockBytes, skyLight.data(), skyLight.size() * sizeof(std::uint32_t));
+	if (vkResetCommandBuffer(m_streamCmd[index], 0) != VK_SUCCESS) {
 		outError = "Failed to reset streaming command buffer.";
 		return false;
 	}
 	VkCommandBufferBeginInfo begin{};
 	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	r = vkBeginCommandBuffer(m_streamCmd[idx], &begin);
-	if (r != VK_SUCCESS) {
+	if (vkBeginCommandBuffer(m_streamCmd[index], &begin) != VK_SUCCESS) {
 		outError = "Failed to begin streaming command buffer.";
 		return false;
 	}
-	// Two SEPARATE copy commands (voxels -> voxel atlas, heights -> height
-	// atlas): one vkCmdCopyBuffer must never span destination buffers.
-	VkBufferCopy voxelRegion{};
-	voxelRegion.size = static_cast<VkDeviceSize>(m_slotByteStride);
-	voxelRegion.dstOffset =
-			static_cast<VkDeviceSize>(upload.slot) * m_slotByteStride;
-	vkCmdCopyBuffer(m_streamCmd[idx], m_streamStaging[idx], m_voxelBuffer, 1,
-								&voxelRegion);
-	VkBufferCopy heightRegion{};
-	heightRegion.srcOffset = static_cast<VkDeviceSize>(m_slotByteStride);
-	heightRegion.size = static_cast<VkDeviceSize>(m_heightSlotWords) * 4u;
-	heightRegion.dstOffset = static_cast<VkDeviceSize>(upload.slot) *
-														static_cast<VkDeviceSize>(m_heightSlotWords) * 4u;
-	vkCmdCopyBuffer(m_streamCmd[idx], m_streamStaging[idx], m_heightBuffer, 1,
-								&heightRegion);
-	VkBufferCopy blockRegion{};
-	blockRegion.srcOffset =
-			static_cast<VkDeviceSize>(m_slotByteStride) +
-			static_cast<VkDeviceSize>(m_heightSlotWords) * 4u;
-	blockRegion.size = static_cast<VkDeviceSize>(m_blockHeightSlotWords) * 4u;
-	blockRegion.dstOffset =
-			static_cast<VkDeviceSize>(upload.slot) *
-			static_cast<VkDeviceSize>(m_blockHeightSlotWords) * 4u;
-	vkCmdCopyBuffer(m_streamCmd[idx], m_streamStaging[idx],
-	                m_blockHeightBuffer, 1, &blockRegion);
-	r = vkEndCommandBuffer(m_streamCmd[idx]);
-	if (r != VK_SUCCESS) {
+	VkBufferCopy voxelRegion{0, static_cast<VkDeviceSize>(upload.slot) * voxelBytes, voxelBytes};
+	VkBufferCopy heightRegion{voxelBytes, static_cast<VkDeviceSize>(upload.slot) * heightBytes, heightBytes};
+	VkBufferCopy blockRegion{voxelBytes + heightBytes, static_cast<VkDeviceSize>(upload.slot) * blockBytes, blockBytes};
+	VkBufferCopy skyLightRegion{voxelBytes + heightBytes + blockBytes, static_cast<VkDeviceSize>(upload.slot) * skyLightBytes, skyLightBytes};
+	vkCmdCopyBuffer(m_streamCmd[index], m_streamStaging[index], m_voxelBuffer, 1, &voxelRegion);
+	vkCmdCopyBuffer(m_streamCmd[index], m_streamStaging[index], m_heightBuffer, 1, &heightRegion);
+	vkCmdCopyBuffer(m_streamCmd[index], m_streamStaging[index], m_blockHeightBuffer, 1, &blockRegion);
+	vkCmdCopyBuffer(m_streamCmd[index], m_streamStaging[index], m_skyLightBuffer, 1, &skyLightRegion);
+	if (vkEndCommandBuffer(m_streamCmd[index]) != VK_SUCCESS) {
 		outError = "Failed to end streaming command buffer.";
 		return false;
 	}
-
 	VkSubmitInfo submit{};
 	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit.commandBufferCount = 1;
-	submit.pCommandBuffers = &m_streamCmd[idx];
-	r = vkQueueSubmit(queue, 1, &submit, m_streamFence[idx]);
-	if (r != VK_SUCCESS) {
+	submit.pCommandBuffers = &m_streamCmd[index];
+	if (vkQueueSubmit(queue, 1, &submit, m_streamFence[index]) != VK_SUCCESS) {
 		outError = "Failed to submit streaming chunk upload.";
 		return false;
 	}
-	m_streamFencePending[idx] = true;
-	m_streamParity = idx;
+	m_streamFencePending[index] = true;
+	m_streamParity = index;
 	return true;
 }
 
@@ -1212,185 +1035,6 @@ bool VoxelResources::uploadFarFieldDelta(
 	return true;
 }
 
-bool VoxelResources::ensureSdfUploadResources(
-		VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool,
-		std::string& outError) {
-	if (m_sdfStaging != VK_NULL_HANDLE) {
-		return true;
-	}
-	const VkDeviceSize bytes =
-			static_cast<VkDeviceSize>(m_sdfCells) * 4u;
-	if (bytes == 0) {
-		outError = "SDF buffer is not sized on this resource set.";
-		return false;
-	}
-	if (!utils::createBuffer(device, physicalDevice, bytes,
-							VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-							VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-							VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-							m_sdfStaging, m_sdfStagingMemory, outError)) {
-		return false;
-	}
-	VkResult r = vkMapMemory(device, m_sdfStagingMemory, 0, VK_WHOLE_SIZE, 0,
-							 &m_sdfStagingMapped);
-	if (r != VK_SUCCESS || m_sdfStagingMapped == nullptr) {
-		outError = "Failed to map SDF staging memory.";
-		return false;
-	}
-	VkCommandBufferAllocateInfo alloc{};
-	alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-	alloc.commandPool = commandPool;
-	alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	alloc.commandBufferCount = 1;
-	r = vkAllocateCommandBuffers(device, &alloc, &m_sdfCmd);
-	if (r != VK_SUCCESS) {
-		outError = "Failed to allocate SDF upload command buffer.";
-		return false;
-	}
-	VkFenceCreateInfo fence{};
-	fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-	fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-	r = vkCreateFence(device, &fence, nullptr, &m_sdfFence);
-	if (r != VK_SUCCESS) {
-		outError = "Failed to create SDF upload fence.";
-		return false;
-	}
-	m_sdfCommandPool = commandPool;
-	return true;
-}
-
-bool VoxelResources::beginSdfUpload(
-		VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool,
-		VkQueue queue, const std::vector<std::uint32_t>& seeds,
-		std::uint32_t half, std::int32_t boxX, std::int32_t boxY,
-		std::int32_t boxZ,
-		std::uint32_t nx, std::uint32_t ny, std::uint32_t nz,
-		std::string& outError) {
-	(void)boxX; (void)boxY; (void)boxZ; (void)nx; (void)ny; (void)nz;
-	if (m_sdfBuffer == VK_NULL_HANDLE) {
-		outError = "SDF buffer is not enabled on this resource set.";
-		return false;
-	}
-	// Pass 49: the band-cropped field is smaller than the buffer bound, which
-	// is sized for the full-height box (both halves, bound stride).
-	if (seeds.empty() || seeds.size() > m_sdfCells) {
-		outError = "SDF field does not fit the SDF buffer.";
-		return false;
-	}
-	if (half >= vv::voxel::kSdfHalves) {
-		outError = "SDF half index out of range.";
-		return false;
-	}
-	if (!ensureSdfUploadResources(device, physicalDevice, commandPool,
-								 outError)) {
-		return false;
-	}
-	// The staging buffer may only be rewritten once the previous copy out of
-	// it has landed. The caller never starts a new upload before the last one
-	// was published, and publishing requires this fence, so this wait is
-	// retired by construction - it is here for the safety of the invariant,
-	// not as a frame cost.
-	if (m_sdfFencePending) {
-		vkWaitForFences(device, 1, &m_sdfFence, VK_TRUE, UINT64_MAX);
-		m_sdfFencePending = false;
-	}
-	// Created SIGNALED (see uploadChunksStreaming): reset before every submit,
-	// not only for the submits that found it still pending.
-	vkResetFences(device, 1, &m_sdfFence);
-	std::memcpy(m_sdfStagingMapped, seeds.data(),
-				seeds.size() * sizeof(std::uint32_t));
-	VkResult r = vkResetCommandBuffer(m_sdfCmd, 0);
-	if (r != VK_SUCCESS) {
-		outError = "Failed to reset SDF upload command buffer.";
-		return false;
-	}
-	VkCommandBufferBeginInfo begin{};
-	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	r = vkBeginCommandBuffer(m_sdfCmd, &begin);
-	if (r != VK_SUCCESS) {
-		outError = "Failed to begin SDF upload command buffer.";
-		return false;
-	}
-	VkBufferCopy region{};
-	region.srcOffset = 0;
-	// The spare half: the live one keeps holding exactly the seeds the
-	// published box describes for as long as any frame can read them.
-	// Bound stride, matching dims.w (writeSdfBox): the shader and this copy
-	// must agree on where the half starts.
-	region.dstOffset = static_cast<VkDeviceSize>(half) * m_sdfCells * 4u;
-	region.size = static_cast<VkDeviceSize>(seeds.size()) * 4u;
-	vkCmdCopyBuffer(m_sdfCmd, m_sdfStaging, m_sdfBuffer, 1, &region);
-	r = vkEndCommandBuffer(m_sdfCmd);
-	if (r != VK_SUCCESS) {
-		outError = "Failed to end SDF upload command buffer.";
-		return false;
-	}
-	VkSubmitInfo submit{};
-	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	submit.commandBufferCount = 1;
-	submit.pCommandBuffers = &m_sdfCmd;
-	r = vkQueueSubmit(queue, 1, &submit, m_sdfFence);
-	if (r != VK_SUCCESS) {
-		outError = "Failed to submit SDF upload.";
-		return false;
-	}
-	// Pass 42: hand back with the copy in flight. The frame polls
-	// sdfUploadComplete() and only then publishes the box, so nothing waits
-	// here - the copy rides the queue behind the frames that read the old
-	// pairing and lands on its own.
-	m_sdfFencePending = true;
-	return true;
-}
-
-bool VoxelResources::sdfUploadComplete(VkDevice device) {
-	if (!m_sdfFencePending || m_sdfFence == VK_NULL_HANDLE) {
-		return false;
-	}
-	return vkGetFenceStatus(device, m_sdfFence) == VK_SUCCESS;
-}
-
-void VoxelResources::writeSdfBox(std::int32_t boxX, std::int32_t boxY,
-		std::int32_t boxZ, std::uint32_t nx, std::uint32_t ny,
-		std::uint32_t nz, std::uint32_t seedBitsX, std::uint32_t seedBitsY,
-		std::uint32_t seedBitsZ, bool active, std::uint32_t half) {
-	if (m_mappedSdfBox == nullptr) {
-		return;
-	}
-	// dims.w = the base CELL OFFSET of the live half in the seed buffer (pass
-	// 49), not the half index: the halves are strided by the BUFFER's cell
-	// count, so a shorter (band-cropped) field copied into the spare half can
-	// never overlap the live one - with a per-field stride the shader's base
-	// and the writer's offset would disagree exactly when the two fields have
-	// different heights.
-	// The seed indices are u32 in the shader and in the field's own encoding,
-	// so the bound is representable by construction (m_sdfCells is 4.7 M for
-	// the default world).
-	const std::uint32_t baseCell = static_cast<std::uint32_t>(
-			static_cast<std::uint64_t>(half) * m_sdfCells);
-	// The whole 12-word block comes from the ONE layout struct (SdfBoxUniform),
-	// and storeSdfBoxUniform writes every word of it: payload first, `box.w`
-	// (the active word the shader tests) LAST behind a release fence, so a
-	// dispatch that samples this buffer mid-write cannot see "active" next to
-	// an origin that is still the previous build's (pass 42).
-	//
-	// Pass 51: pass 50 added seedBits to the block and to this signature but
-	// stored none of the three words, so the shader decoded every cell with
-	// zero masks - the field stopped occluding and the 3D shadows disappeared.
-	// Going through the layout struct is what makes "forgot a word" impossible:
-	// makeSdfBoxUniform assigns all twelve and the tests read all twelve.
-	vv::voxel::storeSdfBoxUniform(
-			vv::voxel::makeSdfBoxUniform(boxX, boxY, boxZ, nx, ny, nz, seedBitsX,
-																	 seedBitsY, seedBitsZ, active, baseCell),
-			static_cast<std::uint32_t*>(m_mappedSdfBox));
-}
-
-void VoxelResources::clearSdfBox() {
-	if (m_mappedSdfBox == nullptr) {
-		return;
-	}
-	writeSdfBox(0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0);
-}
 
 bool VoxelResources::writeChunkTable(
 		const std::vector<std::uint32_t>& slotPerCell, std::uint32_t half) {
@@ -1444,6 +1088,15 @@ void VoxelResources::cleanup(VkDevice device) {
 		vkUnmapMemory(device, m_chunkTableMemory);
 		m_mappedTable = nullptr;
 	}
+	if (m_skyLightBuffer != VK_NULL_HANDLE) {
+		vkDestroyBuffer(device, m_skyLightBuffer, nullptr);
+		m_skyLightBuffer = VK_NULL_HANDLE;
+	}
+	if (m_skyLightMemory != VK_NULL_HANDLE) {
+		vkFreeMemory(device, m_skyLightMemory, nullptr);
+		m_skyLightMemory = VK_NULL_HANDLE;
+	}
+
 	if (m_heightBuffer != VK_NULL_HANDLE) {
 		vkDestroyBuffer(device, m_heightBuffer, nullptr);
 		m_heightBuffer = VK_NULL_HANDLE;
@@ -1535,47 +1188,6 @@ void VoxelResources::cleanup(VkDevice device) {
 		vkFreeMemory(device, m_farMemory, nullptr);
 		m_farMemory = VK_NULL_HANDLE;
 	}
-	if (m_sdfStaging != VK_NULL_HANDLE) {
-		vkDestroyBuffer(device, m_sdfStaging, nullptr);
-		m_sdfStaging = VK_NULL_HANDLE;
-	}
-	if (m_sdfStagingMemory != VK_NULL_HANDLE) {
-		if (m_sdfStagingMapped != nullptr) {
-			vkUnmapMemory(device, m_sdfStagingMemory);
-			m_sdfStagingMapped = nullptr;
-		}
-		vkFreeMemory(device, m_sdfStagingMemory, nullptr);
-		m_sdfStagingMemory = VK_NULL_HANDLE;
-	}
-	if (m_sdfCmd != VK_NULL_HANDLE && m_sdfCommandPool != VK_NULL_HANDLE) {
-		vkFreeCommandBuffers(device, m_sdfCommandPool, 1, &m_sdfCmd);
-		m_sdfCmd = VK_NULL_HANDLE;
-	}
-	m_sdfCommandPool = VK_NULL_HANDLE;
-	if (m_sdfFence != VK_NULL_HANDLE) {
-		vkDestroyFence(device, m_sdfFence, nullptr);
-		m_sdfFence = VK_NULL_HANDLE;
-	}
-	if (m_sdfBuffer != VK_NULL_HANDLE) {
-		vkDestroyBuffer(device, m_sdfBuffer, nullptr);
-		m_sdfBuffer = VK_NULL_HANDLE;
-	}
-	if (m_sdfMemory != VK_NULL_HANDLE) {
-		vkFreeMemory(device, m_sdfMemory, nullptr);
-		m_sdfMemory = VK_NULL_HANDLE;
-	}
-	if (m_sdfBoxBuffer != VK_NULL_HANDLE) {
-		vkDestroyBuffer(device, m_sdfBoxBuffer, nullptr);
-		m_sdfBoxBuffer = VK_NULL_HANDLE;
-	}
-	if (m_sdfBoxMemory != VK_NULL_HANDLE) {
-		if (m_mappedSdfBox != nullptr) {
-			vkUnmapMemory(device, m_sdfBoxMemory);
-			m_mappedSdfBox = nullptr;
-		}
-		vkFreeMemory(device, m_sdfBoxMemory, nullptr);
-		m_sdfBoxMemory = VK_NULL_HANDLE;
-	}
 	if (m_paletteBuffer != VK_NULL_HANDLE) {
 		vkDestroyBuffer(device, m_paletteBuffer, nullptr);
 		m_paletteBuffer = VK_NULL_HANDLE;
@@ -1603,6 +1215,7 @@ void VoxelResources::cleanup(VkDevice device) {
 	m_slotCount = 0;
 	m_slotByteStride = 0;
 	m_heightSlotWords = 0;
+	m_skyLightSlotWords = 0;
 	m_tableElements = 0;
 	m_farCellsPerHalf = 0;
 }

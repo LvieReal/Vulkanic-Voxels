@@ -1,7 +1,9 @@
 #include "voxel/Chunk.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <vector>
 
 namespace vv::voxel {
 
@@ -35,6 +37,67 @@ void Chunk::set(std::uint32_t x, std::uint32_t y, std::uint32_t z,
 	m_voxelTypes[static_cast<std::size_t>(index(x, y, z))] =
 			static_cast<std::uint8_t>(type);
 	m_heightMapDirty = true;
+	m_skyLightDirty = true;
+}
+
+void Chunk::recomputeSkyLight() const {
+	const std::size_t count = static_cast<std::size_t>(voxelCount());
+	m_skyLight.assign(count, 0);
+	std::vector<std::uint32_t> frontier;
+	frontier.reserve(count);
+	for (std::uint32_t z = 0; z < m_sizeZ; ++z) {
+		for (std::uint32_t x = 0; x < m_sizeX; ++x) {
+			bool openSky = true;
+			for (std::uint32_t y = m_sizeY; y-- > 0;) {
+				const std::size_t cell = static_cast<std::size_t>(index(x, y, z));
+				if (m_voxelTypes[cell] != static_cast<std::uint8_t>(VoxelType::Air)) {
+					openSky = false;
+					continue;
+				}
+				if (openSky) {
+					m_skyLight[cell] = 15;
+					frontier.push_back(static_cast<std::uint32_t>(cell));
+				}
+			}
+		}
+	}
+	for (std::size_t head = 0; head < frontier.size(); ++head) {
+		const std::uint32_t cell = frontier[head];
+		const std::uint8_t light = m_skyLight[cell];
+		if (light <= 1) {
+			continue;
+		}
+		const std::uint32_t x = cell % m_sizeX;
+		const std::uint32_t yz = cell / m_sizeX;
+		const std::uint32_t y = yz % m_sizeY;
+		const std::uint32_t z = yz / m_sizeY;
+		const auto spread = [this, &frontier, light](std::uint32_t nx, std::uint32_t ny, std::uint32_t nz) {
+			const std::size_t next = static_cast<std::size_t>(index(nx, ny, nz));
+			if (m_voxelTypes[next] != static_cast<std::uint8_t>(VoxelType::Air) || m_skyLight[next] >= light - 1) {
+				return;
+			}
+			m_skyLight[next] = static_cast<std::uint8_t>(light - 1);
+			frontier.push_back(static_cast<std::uint32_t>(next));
+		};
+		if (x > 0) spread(x - 1, y, z);
+		if (x + 1 < m_sizeX) spread(x + 1, y, z);
+		if (y > 0) spread(x, y - 1, z);
+		if (y + 1 < m_sizeY) spread(x, y + 1, z);
+		if (z > 0) spread(x, y, z - 1);
+		if (z + 1 < m_sizeZ) spread(x, y, z + 1);
+	}
+	m_skyLightWords.assign(static_cast<std::size_t>(skyLightWordStride()), 0);
+	for (std::size_t cell = 0; cell < m_skyLight.size(); ++cell) {
+		m_skyLightWords[cell >> 3u] |= static_cast<std::uint32_t>(m_skyLight[cell]) << ((cell & 7u) * 4u);
+	}
+	m_skyLightDirty = false;
+}
+
+const std::vector<std::uint32_t>& Chunk::skyLightWords() const {
+	if (m_skyLightDirty) {
+		recomputeSkyLight();
+	}
+	return m_skyLightWords;
 }
 
 void Chunk::recomputeHeightMap() const {
@@ -129,6 +192,7 @@ void Chunk::setVoxelTypes(std::vector<std::uint8_t>&& types) {
 	// by 4 - but stay safe for any future geometry).
 	m_voxelTypes.resize(paddedByteSize());
 	m_heightMapDirty = true;
+	m_skyLightDirty = true;
 }
 
 const std::vector<std::uint16_t>& Chunk::heightMap() const {

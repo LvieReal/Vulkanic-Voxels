@@ -71,11 +71,14 @@ class Chunk final {
 	void setVoxelTypes(std::vector<std::uint8_t>&& types);
 
 	const std::vector<std::uint8_t>& voxelTypes() const { return m_voxelTypes; }
+	const std::vector<std::uint32_t>& skyLightWords() const;
+	std::uint64_t skyLightWordStride() const { return (voxelCount() + 7u) / 8u; }
 
  private:
 	std::uint64_t index(std::uint32_t x, std::uint32_t y,
 											std::uint32_t z) const;
 	void recomputeHeightMap() const;
+	void recomputeSkyLight() const;
 
 	std::int32_t m_chunkX = 0;
 	std::int32_t m_chunkZ = 0;
@@ -83,6 +86,10 @@ class Chunk final {
 	std::uint32_t m_sizeY = 0;
 	std::uint32_t m_sizeZ = 0;
 	std::vector<std::uint8_t> m_voxelTypes;
+
+	mutable std::vector<std::uint8_t> m_skyLight;
+	mutable std::vector<std::uint32_t> m_skyLightWords;
+	mutable bool m_skyLightDirty = true;
 
 	mutable std::vector<std::uint16_t> m_heightMap;
 	mutable std::vector<std::uint32_t> m_heightMapWords;
